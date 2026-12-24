@@ -1,0 +1,14 @@
+# Python backend
+backend/.venv/
+backend/__pycache__/
+*.py[cod]
+backend/smartspend.db
+backend/.secret_key
+.env
+# React / Vite frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+# macOS & VS Code
+.DS_Store
+.vscode/
