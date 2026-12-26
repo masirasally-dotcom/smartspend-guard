@@ -1,6 +1,16 @@
 import { useEffect, useState } from "react";
-import { ShieldCheck, Vault, Activity, RefreshCw, AlertTriangle, TrendingUp } from "lucide-react";
-import { api } from "./api";
+import {
+  ShieldCheck,
+  Vault,
+  Activity,
+  RefreshCw,
+  AlertTriangle,
+  TrendingUp,
+  LogOut,
+  User,
+} from "lucide-react";
+import { api, clearToken, getToken } from "./api";
+import AuthScreen from "./components/AuthScreen";
 import CategoryCard from "./components/CategoryCard";
 import ForecastChart from "./components/ForecastChart";
 import TransactionSim from "./components/TransactionSim";
@@ -8,6 +18,8 @@ import OverrideModal from "./components/OverrideModal";
 import SimulationWorkbench from "./components/SimulationWorkbench";
 
 export default function App() {
+  const [user, setUser] = useState(null);
+  const [authChecked, setAuthChecked] = useState(false);
   const [data, setData] = useState(null);
   const [tab, setTab] = useState("dashboard");
   const [error, setError] = useState("");
@@ -16,18 +28,41 @@ export default function App() {
   const [simResult, setSimResult] = useState(null);
   const [simLoading, setSimLoading] = useState(false);
 
+  function logout() {
+    clearToken();
+    setUser(null);
+    setData(null);
+    setSimResult(null);
+    setToast("");
+    setError("");
+    setTab("dashboard");
+  }
+
   async function refresh() {
     try {
       const dash = await api.getDashboard();
+      setUser(dash.user);
       setData(dash);
       setError("");
     } catch (err) {
+      if (err.status === 401) {
+        logout();
+        return;
+      }
       setError(`Could not reach FastAPI backend at http://127.0.0.1:8000 (${err.message}).`);
     }
   }
 
   useEffect(() => {
-    refresh();
+    async function init() {
+      if (!getToken()) {
+        setAuthChecked(true);
+        return;
+      }
+      await refresh();
+      setAuthChecked(true);
+    }
+    init();
   }, []);
 
   function notify(msg) {
@@ -35,31 +70,65 @@ export default function App() {
     setTimeout(() => setToast(""), 3500);
   }
 
-  async function handleUpdateBudget(category, monthlyLimit, enforcementLevel) {
-    await api.updateBudget(category, {
-      monthly_limit: monthlyLimit,
-      enforcement_level: enforcementLevel,
-    });
-    notify(`Updated ${category} limit & enforcement rule.`);
+  async function handleAuthSuccess(loggedInUser) {
+    setUser(loggedInUser);
+    setData(null);
+    setError("");
     await refresh();
+  }
+
+  async function handleApiError(err) {
+    if (err.status === 401) {
+      logout();
+      return;
+    }
+    notify(err.message);
+  }
+
+  async function handleUpdateBudget(category, monthlyLimit, enforcementLevel) {
+    try {
+      await api.updateBudget(category, {
+        monthly_limit: monthlyLimit,
+        enforcement_level: enforcementLevel,
+      });
+      notify(`Updated ${category} limit & enforcement rule.`);
+      await refresh();
+    } catch (err) {
+      await handleApiError(err);
+    }
   }
 
   async function handleSimulateTx(payload) {
-    const res = await api.simulateTx(payload);
-    await refresh();
-    return res;
+    try {
+      const res = await api.simulateTx(payload);
+      await refresh();
+      return res;
+    } catch (err) {
+      if (err.status === 401) {
+        logout();
+      }
+      throw err;
+    }
   }
 
   async function handleRecategorize(txId, newCategory) {
-    const res = await api.recategorize(txId, newCategory);
-    notify(res.message);
-    await refresh();
+    try {
+      const res = await api.recategorize(txId, newCategory);
+      notify(res.message);
+      await refresh();
+    } catch (err) {
+      await handleApiError(err);
+    }
   }
 
   async function handleResolvePending(txId, action) {
-    const res = await api.resolvePending(txId, action);
-    notify(res.note);
-    await refresh();
+    try {
+      const res = await api.resolvePending(txId, action);
+      notify(res.note);
+      await refresh();
+    } catch (err) {
+      await handleApiError(err);
+    }
   }
 
   async function handleDivertVault() {
@@ -68,7 +137,7 @@ export default function App() {
       notify(`Diverted $${res.diverted.toFixed(2)} into locked Emergency Vault!`);
       await refresh();
     } catch (err) {
-      notify(err.message);
+      await handleApiError(err);
     }
   }
 
@@ -77,15 +146,29 @@ export default function App() {
     try {
       const res = await api.runSimulation(numAccounts);
       setSimResult(res);
+    } catch (err) {
+      await handleApiError(err);
     } finally {
       setSimLoading(false);
     }
   }
 
   async function handleReset() {
-    await api.resetDemo();
-    notify("Demo data reset to Day 10 seed.");
-    await refresh();
+    try {
+      await api.resetDemo();
+      notify("Demo data reset to Day 10 seed.");
+      await refresh();
+    } catch (err) {
+      await handleApiError(err);
+    }
+  }
+
+  if (!authChecked) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-300 flex items-center justify-center">
+        Checking session...
+      </div>
+    );
   }
 
   if (error) {
@@ -98,16 +181,29 @@ export default function App() {
             Start the backend in VS Code terminal:{" "}
             <code className="text-indigo-300">cd backend && fastapi dev main.py</code>
           </p>
-          <button
-            type="button"
-            onClick={refresh}
-            className="rounded-lg bg-indigo-600 px-4 py-2 text-sm text-white cursor-pointer"
-          >
-            Retry Connection
-          </button>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={refresh}
+              className="rounded-lg bg-indigo-600 px-4 py-2 text-sm text-white cursor-pointer"
+            >
+              Retry Connection
+            </button>
+            <button
+              type="button"
+              onClick={logout}
+              className="rounded-lg border border-slate-700 px-4 py-2 text-sm text-slate-300 cursor-pointer"
+            >
+              Back to Sign In
+            </button>
+          </div>
         </div>
       </div>
     );
+  }
+
+  if (!user) {
+    return <AuthScreen onAuthSuccess={handleAuthSuccess} />;
   }
 
   if (!data) {
@@ -157,13 +253,26 @@ export default function App() {
             ))}
           </nav>
 
-          <button
-            type="button"
-            onClick={handleReset}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-300 hover:text-white cursor-pointer"
-          >
-            <RefreshCw className="h-3.5 w-3.5" /> Reset Demo
-          </button>
+          <div className="flex items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300">
+              <User className="h-3.5 w-3.5 text-indigo-400" />
+              {user.username}
+            </span>
+            <button
+              type="button"
+              onClick={handleReset}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-300 hover:text-white cursor-pointer"
+            >
+              <RefreshCw className="h-3.5 w-3.5" /> Reset Demo
+            </button>
+            <button
+              type="button"
+              onClick={logout}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-300 hover:bg-rose-500/20 cursor-pointer"
+            >
+              <LogOut className="h-3.5 w-3.5" /> Log Out
+            </button>
+          </div>
         </div>
       </header>
 
