@@ -1,16 +1,26 @@
-import random
+import hashlib
+import hmac
+import os
 import re
+import secrets
 import sqlite3
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt import InvalidTokenError
 from pydantic import BaseModel, Field
 
+from audit_store import (
+    is_token_revoked,
+    log_audit_event,
+    prune_expired_revocations,
+    revoke_token_jti,
+)
 from database import (
     DEFAULT_CURRENT_DAY,
     get_conn,
@@ -29,32 +39,68 @@ from math_engine import (
     markov_month_end_probabilities,
     run_monte_carlo_simulation,
 )
+from rate_limit import FailedAttemptTracker, SlidingWindowRateLimiter
 from security import (
     create_access_token,
+    get_secret_key_bytes,
     hash_password,
     verify_access_token,
+    verify_dummy_password,
     verify_password,
 )
+from security_headers import SecurityHeadersMiddleware
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db(force_reset=False)
+    with get_conn() as conn:
+        prune_expired_revocations(conn)
     yield
 
 
-app = FastAPI(title="SmartSpend Guard API", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="SmartSpend Guard API", version="3.0.0", lifespan=lifespan)
 
+# Register SecurityHeadersMiddleware BEFORE CORSMiddleware so CORS runs outermost.
+app.add_middleware(
+    SecurityHeadersMiddleware,
+    enable_hsts=os.getenv("SMARTSPEND_ENABLE_HSTS", "0") == "1",
+)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 bearer_scheme = HTTPBearer(auto_error=False)
 USERNAME_RE = re.compile(r"^[a-z0-9._-]{3,32}$")
+OTP_MAX_ATTEMPTS = 3
+
+# Rate limiters & brute-force lockout trackers
+register_limiter = SlidingWindowRateLimiter(max_requests=5, window_seconds=600)
+login_limiter = SlidingWindowRateLimiter(max_requests=10, window_seconds=60)
+login_lockout = FailedAttemptTracker(max_failures=5, window_seconds=300, lockout_seconds=300)
+otp_request_limiter = SlidingWindowRateLimiter(max_requests=3, window_seconds=300)
+otp_verify_limiter = SlidingWindowRateLimiter(max_requests=5, window_seconds=300)
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={"detail": "An unexpected server error occurred."},
+    )
+
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _hash_otp(user_id: int, code: str) -> str:
+    message = f"{user_id}:{code.strip()}".encode("utf-8")
+    return hmac.new(get_secret_key_bytes(), message, hashlib.sha256).hexdigest()
 
 
 class AuthRegisterInput(BaseModel):
@@ -108,9 +154,9 @@ class SimulationInput(BaseModel):
     seed: int = 42
 
 
-def get_current_user(
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
-) -> dict:
+def _decode_and_validate_credentials(
+    credentials: Optional[HTTPAuthorizationCredentials],
+) -> tuple[dict, dict]:
     if not credentials or credentials.scheme.lower() != "bearer":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -119,6 +165,7 @@ def get_current_user(
     try:
         payload = verify_access_token(credentials.credentials)
         user_id = int(payload["sub"])
+        jti = payload["jti"]
     except (InvalidTokenError, KeyError, ValueError):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -126,6 +173,11 @@ def get_current_user(
         )
 
     with get_conn() as conn:
+        if is_token_revoked(conn, jti):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session token has been revoked. Please log in again.",
+            )
         row = conn.execute(
             "SELECT id, username FROM users WHERE id = ?", (user_id,)
         ).fetchone()
@@ -134,7 +186,14 @@ def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Account no longer exists.",
         )
-    return {"id": int(row["id"]), "username": row["username"]}
+    return {"id": int(row["id"]), "username": row["username"]}, payload
+
+
+def get_current_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+) -> dict:
+    user, _ = _decode_and_validate_credentials(credentials)
+    return user
 
 
 def _get_current_day(conn, user_id: int) -> int:
@@ -146,7 +205,16 @@ def _get_current_day(conn, user_id: int) -> int:
 
 
 @app.post("/api/auth/register", status_code=status.HTTP_201_CREATED)
-def register_user(payload: AuthRegisterInput):
+def register_user(payload: AuthRegisterInput, request: Request):
+    ip = _client_ip(request)
+    limit = register_limiter.check(f"reg:{ip}")
+    if not limit.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many registration attempts. Please try again later.",
+            headers={"Retry-After": str(limit.retry_after)},
+        )
+
     username = payload.username.strip().lower()
     if not USERNAME_RE.match(username):
         raise HTTPException(
@@ -163,6 +231,7 @@ def register_user(payload: AuthRegisterInput):
             )
             user_id = int(cur.lastrowid)
             seed_user_data(conn, user_id)
+            log_audit_event(conn, "REGISTER", user_id=user_id, username=username, ip_address=ip)
             conn.commit()
         except sqlite3.IntegrityError:
             raise HTTPException(
@@ -179,26 +248,92 @@ def register_user(payload: AuthRegisterInput):
 
 
 @app.post("/api/auth/login")
-def login_user(payload: AuthLoginInput):
+def login_user(payload: AuthLoginInput, request: Request):
+    ip = _client_ip(request)
+    rate = login_limiter.check(f"login:{ip}")
+    if not rate.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many login requests. Please slow down.",
+            headers={"Retry-After": str(rate.retry_after)},
+        )
+
     username = payload.username.strip().lower()
+    lock_key = f"{ip}:{username}"
+    lock_status = login_lockout.is_locked(lock_key)
+    if not lock_status.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Account temporarily locked due to repeated failed attempts.",
+            headers={"Retry-After": str(lock_status.retry_after)},
+        )
+
     with get_conn() as conn:
         row = conn.execute(
             "SELECT id, username, password_hash FROM users WHERE username = ?",
             (username,),
         ).fetchone()
-    if not row or not verify_password(payload.password, row["password_hash"]):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid username or password.",
+
+        if not row:
+            verify_dummy_password(payload.password)
+            attempt = login_lockout.record_failure(lock_key)
+            log_audit_event(
+                conn,
+                "LOCKOUT_TRIGGERED" if not attempt.allowed else "LOGIN_FAILED",
+                username=username,
+                ip_address=ip,
+                detail="Unknown username",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid username or password.",
+            )
+
+        if not verify_password(payload.password, row["password_hash"]):
+            attempt = login_lockout.record_failure(lock_key)
+            log_audit_event(
+                conn,
+                "LOCKOUT_TRIGGERED" if not attempt.allowed else "LOGIN_FAILED",
+                user_id=int(row["id"]),
+                username=row["username"],
+                ip_address=ip,
+                detail="Invalid password",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid username or password.",
+            )
+
+        login_lockout.clear(lock_key)
+        user_id = int(row["id"])
+        log_audit_event(
+            conn, "LOGIN_SUCCESS", user_id=user_id, username=row["username"], ip_address=ip
         )
 
-    user_id = int(row["id"])
     token = create_access_token(user_id, row["username"])
     return {
         "access_token": token,
         "token_type": "bearer",
         "user": {"id": user_id, "username": row["username"]},
     }
+
+
+@app.post("/api/auth/logout")
+def logout_user(
+    request: Request,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
+):
+    user, payload = _decode_and_validate_credentials(credentials)
+    with get_conn() as conn:
+        revoke_token_jti(conn, payload["jti"], int(payload["exp"]))
+        log_audit_event(
+            conn,
+            "LOGOUT",
+            user_id=user["id"],
+            username=user["username"],
+            ip_address=_client_ip(request),
+        )
+    return {"message": "Logged out successfully."}
 
 
 @app.get("/api/auth/me")
@@ -500,9 +635,19 @@ def resolve_pending(
 
 @app.post("/api/override/request-otp")
 def request_override_otp(
-    payload: OtpRequestInput, current_user: dict = Depends(get_current_user)
+    payload: OtpRequestInput,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
 ):
     uid = current_user["id"]
+    limit = otp_request_limiter.check(f"otp_req:{uid}")
+    if not limit.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many OTP requests. Please wait before requesting a new code.",
+            headers={"Retry-After": str(limit.retry_after)},
+        )
+
     with get_conn() as conn:
         overrides = {
             r["merchant_lower"]: r["category"]
@@ -512,16 +657,19 @@ def request_override_otp(
             ).fetchall()
         }
         category, _ = categorize_transaction(payload.merchant, payload.mcc, overrides)
-        otp = f"{random.randint(100000, 999999)}"
+        otp = f"{secrets.randbelow(1_000_000):06d}"
+        otp_digest = _hash_otp(uid, otp)
         expires = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+        # Invalidate any prior unused OTPs for this user
+        conn.execute("UPDATE otp_codes SET used = 1 WHERE user_id = ? AND used = 0", (uid,))
         conn.execute(
             """
-            INSERT INTO otp_codes (user_id, code, merchant, mcc, category, amount, day_of_month, expires_at, used)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+            INSERT INTO otp_codes (user_id, code, merchant, mcc, category, amount, day_of_month, expires_at, used, failed_attempts)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
             """,
             (
                 uid,
-                otp,
+                otp_digest,
                 payload.merchant.strip(),
                 payload.mcc,
                 category,
@@ -530,31 +678,91 @@ def request_override_otp(
                 expires,
             ),
         )
+        log_audit_event(
+            conn,
+            "OTP_REQUESTED",
+            user_id=uid,
+            username=current_user["username"],
+            ip_address=_client_ip(request),
+            detail=f"category={category}",
+        )
         conn.commit()
     return {"demo_otp": otp, "expires_in_seconds": 300, "category": category}
 
 
 @app.post("/api/override/verify")
 def verify_override(
-    payload: OverrideVerifyInput, current_user: dict = Depends(get_current_user)
+    payload: OverrideVerifyInput,
+    request: Request,
+    current_user: dict = Depends(get_current_user),
 ):
     uid = current_user["id"]
+    ip = _client_ip(request)
+    limit = otp_verify_limiter.check(f"otp_ver:{uid}")
+    if not limit.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many OTP verification attempts. Please wait.",
+            headers={"Retry-After": str(limit.retry_after)},
+        )
+
     with get_conn() as conn:
         row = conn.execute(
             """
             SELECT * FROM otp_codes
-            WHERE user_id = ? AND code = ? AND used = 0
+            WHERE user_id = ? AND used = 0
             ORDER BY id DESC LIMIT 1
             """,
-            (uid, payload.otp_code.strip()),
+            (uid,),
         ).fetchone()
         if not row:
             raise HTTPException(
                 status_code=400, detail="Invalid or already used OTP code."
             )
         if datetime.fromisoformat(row["expires_at"]) < datetime.now(timezone.utc):
+            conn.execute("UPDATE otp_codes SET used = 1 WHERE id = ?", (row["id"],))
+            conn.commit()
             raise HTTPException(
                 status_code=400, detail="OTP code expired. Request a new code."
+            )
+
+        candidate_digest = _hash_otp(uid, payload.otp_code)
+        if not hmac.compare_digest(row["code"], candidate_digest):
+            attempts = int(row["failed_attempts"]) + 1
+            if attempts >= OTP_MAX_ATTEMPTS:
+                conn.execute(
+                    "UPDATE otp_codes SET used = 1, failed_attempts = ? WHERE id = ?",
+                    (attempts, row["id"]),
+                )
+                log_audit_event(
+                    conn,
+                    "OTP_FAILED",
+                    user_id=uid,
+                    username=current_user["username"],
+                    ip_address=ip,
+                    detail="OTP invalidated after max failed attempts",
+                )
+                conn.commit()
+                raise HTTPException(
+                    status_code=400,
+                    detail="Too many failed attempts. OTP invalidated — request a new code.",
+                )
+            conn.execute(
+                "UPDATE otp_codes SET failed_attempts = ? WHERE id = ?",
+                (attempts, row["id"]),
+            )
+            log_audit_event(
+                conn,
+                "OTP_FAILED",
+                user_id=uid,
+                username=current_user["username"],
+                ip_address=ip,
+                detail=f"attempt={attempts}",
+            )
+            conn.commit()
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid OTP code. {OTP_MAX_ATTEMPTS - attempts} attempt(s) remaining.",
             )
 
         now = datetime.now(timezone.utc).isoformat()
@@ -581,6 +789,14 @@ def verify_override(
             VALUES (?, ?, ?, 1, ?)
             """,
             (uid, cur.lastrowid, payload.rationale.strip(), now),
+        )
+        log_audit_event(
+            conn,
+            "OTP_VERIFIED",
+            user_id=uid,
+            username=current_user["username"],
+            ip_address=ip,
+            detail=f"transaction_id={cur.lastrowid}",
         )
         recalculate_budget(conn, uid, row["category"])
         conn.commit()
@@ -638,7 +854,14 @@ def run_simulation(
 
 
 @app.post("/api/reset")
-def reset_demo(current_user: dict = Depends(get_current_user)):
+def reset_demo(request: Request, current_user: dict = Depends(get_current_user)):
     with get_conn() as conn:
         reset_user_data(conn, current_user["id"])
+        log_audit_event(
+            conn,
+            "RESET",
+            user_id=current_user["id"],
+            username=current_user["username"],
+            ip_address=_client_ip(request),
+        )
     return {"message": "Your demo account was reset to the Day 10 seed."}

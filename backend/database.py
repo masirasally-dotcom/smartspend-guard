@@ -2,6 +2,8 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+from audit_store import init_security_tables
+
 DB_PATH = Path(__file__).parent / "smartspend.db"
 DEFAULT_CURRENT_DAY = 10
 
@@ -9,6 +11,7 @@ DEFAULT_CURRENT_DAY = 10
 def get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
     return conn
 
 
@@ -140,6 +143,8 @@ def init_db(force_reset: bool = False) -> None:
                 "merchant_overrides",
                 "transactions",
                 "budgets",
+                "audit_events",
+                "revoked_tokens",
                 "users",
             ):
                 conn.execute(f"DROP TABLE IF EXISTS {table}")
@@ -216,8 +221,21 @@ def init_db(force_reset: bool = False) -> None:
                 amount REAL NOT NULL,
                 day_of_month INTEGER NOT NULL,
                 expires_at TEXT NOT NULL,
-                used INTEGER NOT NULL DEFAULT 0
+                used INTEGER NOT NULL DEFAULT 0,
+                failed_attempts INTEGER NOT NULL DEFAULT 0
             );
             """
         )
+
+        # Backfill failed_attempts on existing smartspend.db files without wiping data
+        otp_cols = {
+            r["name"]
+            for r in conn.execute("PRAGMA table_info(otp_codes)").fetchall()
+        }
+        if "failed_attempts" not in otp_cols:
+            conn.execute(
+                "ALTER TABLE otp_codes ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0"
+            )
+
+        init_security_tables(conn)
         conn.commit()
