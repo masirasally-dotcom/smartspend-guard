@@ -16,7 +16,7 @@ import ForecastChart from "./components/ForecastChart";
 import TransactionSim from "./components/TransactionSim";
 import OverrideModal from "./components/OverrideModal";
 import SimulationWorkbench from "./components/SimulationWorkbench";
-
+import ModelComparisonPanel from "./components/ModelComparisonPanel";
 export default function App() {
   const [user, setUser] = useState(null);
   const [authChecked, setAuthChecked] = useState(false);
@@ -397,12 +397,17 @@ export default function App() {
         )}
 
         {tab === "workbench" && (
-          <SimulationWorkbench
-            result={simResult}
-            loading={simLoading}
-            onRun={handleRunSimulation}
-          />
-        )}
+  <>
+    <SimulationWorkbench
+      result={simResult}
+      loading={simLoading}
+      onRun={handleRunSimulation}
+    />
+    <div className="mt-6">
+      <ModelComparisonPanel token={getToken()} />
+    </div>
+  </>
+)}
       </main>
 
       <OverrideModal
@@ -432,3 +437,4 @@ function KpiCard({ icon: Icon, label, value, sub, accent, action }) {
     </div>
   );
 }
+
