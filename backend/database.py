@@ -224,6 +224,21 @@ def init_db(force_reset: bool = False) -> None:
                 used INTEGER NOT NULL DEFAULT 0,
                 failed_attempts INTEGER NOT NULL DEFAULT 0
             );
+
+            CREATE TABLE IF NOT EXISTS payment_intents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    checkout_request_id TEXT UNIQUE NOT NULL,
+    phone_number TEXT NOT NULL,
+    amount_kes INTEGER NOT NULL,
+    category TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    mpesa_receipt_number TEXT,
+    result_code INTEGER,
+    result_desc TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
             """
         )
 
@@ -239,3 +254,45 @@ def init_db(force_reset: bool = False) -> None:
 
         init_security_tables(conn)
         conn.commit()
+
+def create_payment_intent(
+        conn,
+        user_id: int,
+        checkout_request_id: str,
+        phone_number: str,
+        amount_kes: int,
+        category: str,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO payment_intents (
+            user_id, checkout_request_id, phone_number, amount_kes, category, status
+        ) VALUES (?, ?, ?, ?, ?, 'PENDING')
+        """,
+        (user_id, checkout_request_id, phone_number, amount_kes, category),
+    )
+    conn.commit()
+
+def update_payment_intent_status(
+conn,
+checkout_request_id: str,
+status: str,
+mpesa_receipt_number: str | None = None,
+result_code: int | None = None,
+result_desc: str | None = None,
+) -> None:
+    conn.execute(
+        """
+        UPDATE payment_intents
+        SET status = ?,
+            mpesa_receipt_number = COALESCE(?, mpesa_receipt_number),
+            result_code = ?,
+            result_desc = ?,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE checkout_request_id = ?
+        AND status = 'PENDING'
+        """,
+        (status, mpesa_receipt_number, result_code, result_desc, checkout_request_id),
+    )
+    conn.commit()
+
