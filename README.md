@@ -1,3 +1,7 @@
+# SmartSpend Guard
+
+![SmartSpend Guard CI](https://github.com/masirasally-dotcom/smartspend-guard/actions/workflows/ci.yml/badge.svg)
+
 SmartSpend Guard is a full-stack personal finance discipline platform designed to prevent budget overruns proactively rather than simply tracking expenses after the fact. It combines a simulated banking transaction engine, rule-based spending controls, mathematical forecasting, and multi-user authentication inside an interactive dashboard.
 Key Capabilities
 Banking API & MCC Simulator: Processes mock card transactions using Merchant Category Codes (MCC) and supports user-defined recategorization rules that persist per merchant.
